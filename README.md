@@ -36,5 +36,31 @@ python3 select_object.py --id 100013 --view --view-mode both
 python3 viewer3d.py --object 100013/raw_textured/100013_raw.obj --torque 100013/100013_torque.ply
 ```
 
+## Direct API Usage
+
+```python
+import dataset_api as api
+
+index = api.build_index("/path/to/PhysX_mobility")
+record = api.get_by_id(index, "100013")
+api.run_pipeline("/path/to/PhysX_mobility", record["id"], output_dir=".")
+```
+
+`run_pipeline` can export RGB views, areal-mass heatmaps, torque tensor maps,
+raw textured OBJ geometry, generalized 3D torque PLY files, and raw torque
+vectors for downstream learning pipelines.
+
+## Validation
+
+```bash
+python3 -m py_compile dataset_api.py select_object.py viewer3d.py
+python3 validate_general_theory.py
+python3 verify_dataset_api.py
+```
+
+The `verify_dataset_api*.py` scripts are optional validation scenarios for
+algorithmic edge cases such as friction cones, tangential contact, rims, and
+advanced contact geometry.
+
 Generated images, meshes, tensors, and object output directories are ignored by
 Git so the repository stays source-focused.
