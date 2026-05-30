@@ -599,3 +599,582 @@ def load_object_parts(dataset_dir: str, object_id: str) -> list[dict]:
                     "name":f"{part_name}_{obj_name}",
                     "uv":uv,"uv_is_clean":cl,"texture":tex,"vertex_colors":vc})
     return parts_list
+
+
+# ---------------------------------------------------------------------------
+# Main pipeline
+# ---------------------------------------------------------------------------
+
+def run_pipeline(
+    dataset_dir:    str,
+    object_id:      str,
+    output_dir:     str  = ".",
+    export_mode:    str  = "individual",
+    export_options: dict = None,
+) -> bool:
+    import matplotlib.pyplot as plt
+    import trimesh, trimesh.visual, cv2
+
+    if export_options is None:
+        export_options = {
+            "areal_mass": True, 
+            "torque_3d_map": True, 
+            "rgb": True, 
+            "3d_rgb": True, 
+            "3d_torque": True,
+            "max_gripper_width": 1.2,   # Set to a huge number so everything fits
+            "friction_coef": 2.0,       # Allow perfectly slipping grazing angles
+            "spike_threshold": 0.1      # Disable geometry filtering
+        }
+    else:
+        export_options.setdefault("max_gripper_width", 1.2)
+        export_options.setdefault("friction_coef", 0.8)
+        export_options.setdefault("spike_threshold", 0.1)
+
+    _warmup_numba()
+
+    print(f"\n  Loading object {object_id} ...")
+    parts = load_object_parts(dataset_dir, object_id)
+    if not parts:
+        print("  Error: No parts loaded."); return False
+
+    # ---- Output dirs ----
+    obj_out_dir = os.path.join(output_dir, str(object_id))
+    if export_mode == "dataset":
+        raw_obj_dir       = os.path.join(obj_out_dir, "models")                   if export_options.get("3d_rgb",        True) else None
+        torque_3d_path    = os.path.join(obj_out_dir, "torques_3d", f"{object_id}_torque.ply") if export_options.get("3d_torque",    True) else None
+        images_dir        = os.path.join(obj_out_dir, "images")                   if export_options.get("rgb",           True) else None
+        mass_dir          = os.path.join(obj_out_dir, "areal_mass")               if export_options.get("areal_mass",    True) else None
+        torque_tensor_dir = os.path.join(obj_out_dir, "torque_tensors")           if export_options.get("torque_3d_map", True) else None
+        torque_vis_dir    = os.path.join(obj_out_dir, "torque_vis")               if export_options.get("torque_3d_map", True) else None
+        base_out_dir      = obj_out_dir
+    else:
+        raw_obj_dir       = os.path.join(obj_out_dir, "raw_textured")             if export_options.get("3d_rgb",        True) else None
+        torque_3d_path    = os.path.join(obj_out_dir, f"{object_id}_torque.ply")  if export_options.get("3d_torque",     True) else None
+        images_dir        = obj_out_dir if export_options.get("rgb",           True) else None
+        mass_dir          = obj_out_dir if export_options.get("areal_mass",    True) else None
+        torque_tensor_dir = obj_out_dir if export_options.get("torque_3d_map", True) else None
+        torque_vis_dir    = obj_out_dir if export_options.get("torque_3d_map", True) else None
+        base_out_dir      = obj_out_dir
+
+    for d in filter(None,[raw_obj_dir, images_dir, mass_dir, torque_tensor_dir, torque_vis_dir,
+                            os.path.dirname(torque_3d_path) if torque_3d_path else None]):
+        os.makedirs(d, exist_ok=True)
+
+    # ---- Kinematics & Scale ----
+    total_mass = 0.0; com_num = np.zeros(3)
+    for p in parts:
+        mesh = p["mesh"]
+        try:
+            # FIX 1: Strictly couple volume and centroid source
+            if mesh.is_watertight and abs(mesh.volume) > 1e-12:
+                vol = abs(mesh.volume)
+                cent = mesh.centroid
+            else:
+                vol = mesh.convex_hull.volume
+                cent = mesh.convex_hull.centroid
+        except Exception: 
+            vol = 0.0
+            cent = np.zeros(3)
+            
+        mass = vol * p["density"]
+        total_mass += mass
+        com_num += cent * mass
+    global_com = com_num / total_mass if total_mass > 0 else np.zeros(3)
+
+    bbox_min = np.min([p["mesh"].vertices.min(0) for p in parts], 0)
+    bbox_max = np.max([p["mesh"].vertices.max(0) for p in parts], 0)
+    
+    raw_extent = float(np.max(bbox_max - bbox_min))
+    extent = raw_extent * 1.2                 
+    min_span = np.float32(raw_extent * 1e-4)  
+
+    g_vec = np.array([0., -9.81, 0.])
+    weight = total_mass * g_vec
+    
+    # if weight[2] >= 0:
+    #     raise ValueError("Gravity misconfiguration: weight vector has non-negative Z component.")
+
+    # ---- 3D Torque PLY (Kinematically Constrained Grasp) ----
+    if export_options.get("3d_torque", True) and torque_3d_path:
+        print("  Calculating Kinematically & Frictionally Constrained Torque for 3D PLY...")
+        
+        scene_mesh = trimesh.util.concatenate([p["mesh"] for p in parts])
+        try:
+            ix_scene = trimesh.ray.ray_pyembree.RayMeshIntersector(scene_mesh)
+        except Exception:
+            ix_scene = trimesh.ray.ray_triangle.RayMeshIntersector(scene_mesh)
+
+        mags_list =[]
+        vecs_list = []  #[FIX-5]
+
+        max_gripper_width = export_options["max_gripper_width"]
+        friction_coef = export_options["friction_coef"]
+        spike_threshold = export_options["spike_threshold"]
+        
+        # THÊM MỚI: Tính threshold chuẩn vật lý
+        cosine_threshold = 1.0 / math.sqrt(1.0 + friction_coef**2)
+
+        for p in parts:
+            m = p["mesh"]
+            # Push origins slightly outside to guarantee first hit is entry, second is exit
+            ray_directions = -m.vertex_normals
+            origins = m.vertices + ray_directions * 1e-4  # offset along ray, not normal
+            vectors = ray_directions
+
+            #[FIX-4] Local Curvature / Spike Check with Surface Area
+            is_graspable = np.ones(len(m.vertices), dtype=bool)
+            g_dir = np.array([0., -1., 0.])  # normalized gravity direction
+            grasp_gravity_alignment = np.abs(vectors @ g_dir)  # cos(angle) with gravity
+            parallel_to_gravity = grasp_gravity_alignment > 0.85  # ~32° threshold
+            is_graspable[parallel_to_gravity] = False
+            try:
+                vf = m.vertex_faces
+                valid_vf = vf >= 0
+                fn_safe = np.vstack([m.face_normals,[0, 0, 0]])
+                vf_safe = np.where(valid_vf, vf, len(m.face_normals))
+                adjacent_normals = fn_safe[vf_safe]
+                vn_expanded = m.vertex_normals[:, None, :]
+                
+                dots = np.sum(adjacent_normals * vn_expanded, axis=2)
+                dots = np.where(valid_vf, dots, 1.0)
+                min_dots = np.min(dots, axis=1)
+
+                # Local area computation to robustly filter micro-spikes
+                face_areas = m.area_faces
+                vertex_area = np.zeros(len(m.vertices))
+                np.add.at(vertex_area, m.faces[:, 0], face_areas / 3.0)
+                np.add.at(vertex_area, m.faces[:, 1], face_areas / 3.0)
+                np.add.at(vertex_area, m.faces[:, 2], face_areas / 3.0)
+
+                median_area = np.median(vertex_area)
+                if median_area > 0:
+                    area_ratio = vertex_area / median_area
+                else:
+                    area_ratio = np.ones_like(vertex_area)
+
+                is_graspable = (min_dots > spike_threshold) & (vertex_area > 1e-8)
+            except Exception:
+                pass
+
+            hit_locs, hit_rays, hit_tris = ix_scene.intersects_location(origins, vectors, multiple_hits=True)
+            
+            pivots = m.vertices.copy()
+            valid_grasps = np.zeros(len(m.vertices), dtype=bool)
+            
+            if len(hit_rays) > 0:
+                hit_dists = np.linalg.norm(hit_locs - origins[hit_rays], axis=1)
+                
+                # Sort hits by distance for each ray
+                order = np.lexsort((hit_dists, hit_rays))
+                sorted_rays = hit_rays[order]
+                sorted_locs = hit_locs[order]
+                sorted_dists = hit_dists[order]
+                sorted_tris = hit_tris[order]
+                
+                uniq_rays, first_indices = np.unique(sorted_rays, return_index=True)
+
+                # Prep arrays for the JIT kernel
+                sorted_normals = scene_mesh.face_normals[sorted_tris].astype(np.float32)
+                ray_dirs = vectors[uniq_rays].astype(np.float32)
+                cosine_threshold_f32 = np.float32(cosine_threshold)
+                max_gripper_width_f32 = np.float32(max_gripper_width)
+
+                # [FIX-1, 2, 3 Revamped] Physics-Aware Backwards Traversal
+                valid_hits_mask, exit_indices = fast_find_physics_aware_exits(
+                    sorted_dists, sorted_normals, first_indices, ray_dirs,
+                    cosine_threshold_f32, min_span, max_gripper_width_f32
+                )
+                
+                # Extract valid rays and their precise entry/exit locations
+                active_rays = uniq_rays[valid_hits_mask]
+                active_entry_locs = sorted_locs[first_indices][valid_hits_mask]
+                active_exit_locs = sorted_locs[exit_indices][valid_hits_mask]
+                
+                # Intersect with Spike check [FIX-4]
+                final_mask = is_graspable[active_rays]
+                final_rays = active_rays[final_mask]
+                final_entry_locs = active_entry_locs[final_mask]
+                final_exit_locs = active_exit_locs[final_mask]
+                
+                pivots[final_rays] = (final_entry_locs + final_exit_locs) / 2.0
+                valid_grasps[final_rays] = True
+            
+            lever_arms = global_com - pivots
+            torques_3d = np.cross(lever_arms, weight)
+            
+            # [FIX 4] Apply Torsional Slip check to PLY export
+            # ray_dirs_active = ray_dirs[valid_hits_mask][final_mask]
+            # t_torsional = np.abs(np.sum(torques_3d[final_rays] * ray_dirs_active, axis=1))
+            # t_total = np.linalg.norm(torques_3d[final_rays], axis=1)
+            # t_total[t_total < 1e-6] = 1.0 # Prevent division by zero
+            
+            # unstable_mask = (t_torsional / t_total) > 0.5
+            # unstable_rays = final_rays[unstable_mask]
+            # valid_grasps[unstable_rays] = False # Mark torsional slips as ungraspable
+            
+            mags = np.linalg.norm(torques_3d, axis=1)
+            mags[~valid_grasps] = -1.0 # Explicitly mark ungraspable regions
+            
+            mags_list.append(mags)
+            vecs_list.append(torques_3d)
+            
+        all_mags = np.concatenate(mags_list)
+        valid_mags = all_mags[all_mags >= 0]
+        if len(valid_mags) > 0:
+            gmin, gmax = valid_mags.min(), valid_mags.max()
+        else:
+            gmin, gmax = 0.0, 1.0
+        grng = gmax - gmin
+        
+        try:
+            import matplotlib as mpl
+            cmap = mpl.colormaps["plasma"].copy()
+        except Exception:
+            try:
+                import matplotlib.cm as cm
+                cmap = cm.get_cmap("plasma").copy()
+            except Exception:
+                import copy, matplotlib.pyplot as plt
+                cmap = copy.copy(plt.get_cmap("viridis"))
+        
+        cmap.set_under("black") # Ungraspable regions painted pitch black
+        
+        av, af, ac = [], [],[]
+        off = 0
+        for p, mags in zip(parts, mags_list):
+            m = p["mesh"]
+            valid = mags >= 0
+            nm = np.zeros(len(mags), dtype=np.float64)
+            
+            if grng > 1e-6:
+                nm[valid] = (mags[valid] - gmin) / grng
+            else:
+                nm[valid] = 0.5
+
+            rgba = cmap(nm)
+            rgba[~valid] = [0.0, 0.0, 0.0, 1.0]  # ← explicitly black, bypass cmap clipping
+            ac.append((rgba[:, :3] * 255).astype("uint8"))
+            av.append(m.vertices)
+            af.append(m.faces + off)
+            off += len(m.vertices)
+            
+        cv_v = np.vstack(av)
+        cc = np.vstack(ac)
+        
+        tm = trimesh.Trimesh(vertices=cv_v, faces=np.vstack(af), process=False)
+        tm.visual = trimesh.visual.ColorVisuals(mesh=tm, vertex_colors=np.hstack([cc, np.full((len(cc),1), 255, dtype="uint8")]))
+        tm.export(torque_3d_path)
+        print(f"  Exported 3D torque PLY -> {torque_3d_path}")
+        
+        # [FIX-5] Export Vector Fields directly
+        all_vecs = np.concatenate(vecs_list)
+        vector_path = torque_3d_path.replace(".ply", "_vectors.npy")
+        np.save(vector_path, all_vecs)
+        print(f"  Exported 3D torque vectors -> {vector_path}")
+
+    # ---- Raw OBJ export with pre-allocated vertex array ----
+    if export_options.get("3d_rgb", True) and raw_obj_dir:
+        print("  Exporting raw textured OBJ...")
+        total_v = sum(len(p["mesh"].vertices) for p in parts); all_v_arr = np.empty((total_v, 3), dtype=np.float64)
+        combined_uvs, combined_uv_idx, mtl_entries = [], [],[]
+        vert_off = uv_off = v_cur = 0
+        for pi, p in enumerate(parts):
+            mesh = p["mesh"]; verts = mesh.vertices; faces = mesh.faces; nv = len(verts); mat = f"part_{pi}"
+            all_v_arr[v_cur:v_cur+nv] = verts; v_cur += nv
+            if p["texture"] is not None and p["uv"] is not None:
+                fn = f"tex_{pi}.png"; Image.fromarray(p["texture"].astype(np.uint8)).save(os.path.join(raw_obj_dir, fn))
+                flat_uvs = p["uv"].reshape(-1, 2)
+                combined_uvs.append(flat_uvs)
+                uv_indices = np.arange(len(flat_uvs)).reshape(-1, 3) + uv_off
+                combined_uv_idx.append((faces+vert_off, uv_indices, mat))
+                uv_off += len(flat_uvs)
+                mtl_entries.append(f"newmtl {mat}\nKa 1 1 1\nKd 1 1 1\nmap_Kd {fn}\n")
+            elif p["vertex_colors"] is not None and len(p["vertex_colors"]) == nv:
+                vc = p["vertex_colors"][:, :3].astype(np.uint8); tw = min(nv, 4096); th = int(np.ceil(nv/tw))
+                ti = np.full((th, tw, 3), 180, dtype=np.uint8); idxs = np.arange(nv); ti[idxs//tw, idxs%tw] = vc
+                fn = f"tex_{pi}.png"; Image.fromarray(ti).save(os.path.join(raw_obj_dir, fn))
+                uvs = np.stack([(idxs%tw+0.5)/tw, 1-(idxs//tw+0.5)/th], axis=1).astype(np.float32)
+                combined_uvs.append(uvs); combined_uv_idx.append((faces+vert_off, faces+uv_off, mat)); uv_off += nv
+                mtl_entries.append(f"newmtl {mat}\nKa 1 1 1\nKd 1 1 1\nmap_Kd {fn}\n")
+            else:
+                combined_uv_idx.append((faces+vert_off, None, mat))
+                mtl_entries.append(f"newmtl {mat}\nKa 0.7 0.75 0.8\nKd 0.7 0.75 0.8\n")
+            vert_off += nv
+        mfn = f"{object_id}_raw.mtl"
+        with open(os.path.join(raw_obj_dir, mfn), "w") as f: f.write("\n".join(mtl_entries))
+        ofn = f"{object_id}_raw.obj"
+        with open(os.path.join(raw_obj_dir, ofn), "w") as f:
+            f.write(f"mtllib {mfn}\n")
+            for v in all_v_arr: f.write(f"v {v[0]:.6f} {v[1]:.6f} {v[2]:.6f}\n")
+            if combined_uvs:
+                for uv in np.vstack(combined_uvs): f.write(f"vt {uv[0]:.6f} {uv[1]:.6f}\n")
+            for fi_arr, uv_arr, mat in combined_uv_idx:
+                f.write(f"usemtl {mat}\n")
+                if uv_arr is not None:
+                    for k in range(len(fi_arr)):
+                        a, b, c = fi_arr[k]+1; ta, tb, tc = uv_arr[k]+1; f.write(f"f {a}/{ta} {b}/{tb} {c}/{tc}\n")
+                else:
+                    for k in range(len(fi_arr)):
+                        a, b, c = fi_arr[k]+1; f.write(f"f {a} {b} {c}\n")
+        print(f"  Exported raw textured OBJ -> {raw_obj_dir}/{ofn}")
+
+    if not any(export_options.get(k, True) for k in ("rgb", "areal_mass", "torque_3d_map")):
+        return True
+
+    # ---- Camera setup ----
+    H, W = 256, 256
+    center = (bbox_max + bbox_min) / 2.0
+    views  =[
+        (0, 60), (60, 60), (120, 60), (180, 60), (240, 60), (300, 60),
+        (0, 0), (60, 0), (120, 0), (180, 0), (240, 0), (300, 0),
+        (0, -60), (60, -60), (120, -60), (180, -60), (240, -60), (300, -60),
+        (0, 90), (0, -90),
+    ]
+    num_views = len(views)
+
+    cam_frames =[]
+    for az, el in views:
+        azr, elr = math.radians(az), math.radians(el)
+        D = np.array([math.cos(elr)*math.cos(azr), math.cos(elr)*math.sin(azr), math.sin(elr)])
+        cp_ = center + D*(extent/2.0); fwd = -D
+        up  = np.array([0., 1., 0.]) if abs(fwd[2]) > 0.99 else np.array([0., 0., 1.])
+        r   = np.cross(fwd, up); r /= np.linalg.norm(r)
+        cu  = np.cross(r, fwd); cu /= np.linalg.norm(cu)
+        cam_frames.append((cp_, fwd, r, cu))
+
+    # ---- Batch all rays, one BVH call per part ----
+    xs = np.linspace(-raw_extent/2, raw_extent/2, W) + 1e-5
+    ys = np.linspace( raw_extent/2, -raw_extent/2, H) + 1e-5
+    xx, yy = np.meshgrid(xs, ys)
+    flat_xy = np.stack([xx.ravel(), yy.ravel()], axis=1)
+
+    mega_origins = np.empty((num_views*H*W, 3), dtype=np.float64)
+    mega_vectors = np.empty((num_views*H*W, 3), dtype=np.float64)
+    for vi, (cp_, fwd, r, cu) in enumerate(cam_frames):
+        base = vi*H*W
+        mega_origins[base:base+H*W] = cp_ + flat_xy[:, 0:1]*r + flat_xy[:, 1:2]*cu
+        mega_vectors[base:base+H*W] = fwd
+
+    rays_per_view = H*W
+    mass_hits = [[] for _ in range(num_views)]
+    rgb_hits  = [[None]*len(parts) for _ in range(num_views)]
+
+    print(f"  Ray intersection: {num_views} views x {len(parts)} parts ...")
+    for pi, p in enumerate(parts):
+        mesh = p["mesh"]
+        try:
+            ix = trimesh.ray.ray_pyembree.RayMeshIntersector(mesh)
+        except Exception:
+            ix = trimesh.ray.ray_triangle.RayMeshIntersector(mesh)
+
+        loc_all, idx_all, tri_all = ix.intersects_location(mega_origins, mega_vectors, multiple_hits=True)
+        if len(idx_all) == 0: continue
+
+        # ── FIX: ensure indices are int64 ──
+        idx_all = idx_all.astype(np.int64)
+        tri_all = tri_all.astype(np.int64)
+
+        vids = idx_all // rays_per_view
+        lids = (idx_all % rays_per_view).astype(np.int64)
+
+        for vi in range(num_views):
+            sel = vids == vi
+            if not sel.any(): continue
+            _, fwd, _, _ = cam_frames[vi]
+            lv = loc_all[sel]; ll = lids[sel]; tv = tri_all[sel]
+            orig_v = mega_origins[vi*rays_per_view + ll]
+            dists  = np.einsum("ij,j->i", lv - orig_v, fwd).astype(np.float32)
+            dens   = np.full(int(sel.sum()), p["density"], dtype=np.float32)
+            # Interpolate vertex normals at the hit location for smooth friction-cone tests
+            v0 = mesh.vertices[mesh.faces[tv, 0]]
+            v1 = mesh.vertices[mesh.faces[tv, 1]]
+            v2 = mesh.vertices[mesh.faces[tv, 2]]
+            n0 = mesh.vertex_normals[mesh.faces[tv, 0]]
+            n1 = mesh.vertex_normals[mesh.faces[tv, 1]]
+            n2 = mesh.vertex_normals[mesh.faces[tv, 2]]
+
+            # Barycentric weights (re-use the same math as your shader)
+            e1 = v1 - v0
+            e2 = v2 - v0
+            dp = lv - v0
+            d00 = np.einsum('ij,ij->i', e1, e1)
+            d01 = np.einsum('ij,ij->i', e1, e2)
+            d11 = np.einsum('ij,ij->i', e2, e2)
+            d20 = np.einsum('ij,ij->i', dp, e1)
+            d21 = np.einsum('ij,ij->i', dp, e2)
+            denom = d00*d11 - d01*d01
+            denom = np.where(np.abs(denom) < 1e-12, 1e-12, denom)  # guard degenerate triangles
+            bv = (d11*d20 - d01*d21) / denom
+            bw = (d00*d21 - d01*d20) / denom
+            bu = 1.0 - bv - bw
+
+            # ← ADD THIS BLOCK
+            bu = np.clip(bu, 0.0, 1.0)
+            bv = np.clip(bv, 0.0, 1.0)
+            bw = np.clip(bw, 0.0, 1.0)
+
+            s = bu + bv + bw
+            s = np.where(s < 1e-9, 1.0, s)   # guard zero-sum (fully degenerate)
+            bu /= s; bv /= s; bw /= s
+
+            norms = (bu[:,None]*n0 + bv[:,None]*n1 + bw[:,None]*n2).astype(np.float32)
+            norms_mag = np.linalg.norm(norms, axis=1, keepdims=True)
+            norms_mag = np.where(norms_mag < 1e-9, 1.0, norms_mag)
+            norms /= norms_mag                # ← renormalize: interpolated normals must be unit vectors
+            mass_hits[vi].append((ll, dists, dens, norms))
+
+        has_uv_map = p["texture"] is not None and p["uv"] is not None
+        if has_uv_map:
+            face_uvs = p["uv"][tri_all]
+            is_unmapped = np.sum(np.abs(face_uvs), axis=(1, 2)) < 1e-6
+        else:
+            is_unmapped = np.ones(len(idx_all), dtype=bool)
+
+        for vi in range(num_views):
+            sel = vids == vi
+            if not sel.any(): continue
+            cp_, fwd, _, _ = cam_frames[vi]
+            lv = loc_all[sel]; ll = lids[sel]; tv = tri_all[sel]
+            unmapped_sel = is_unmapped[sel]
+            
+            dists = np.einsum("ij,j->i", lv - cp_, fwd).astype(np.float32)
+
+            if unmapped_sel.any():
+                dists[unmapped_sel] += np.float32(raw_extent * 2e-3)
+
+            order = np.argsort(dists)
+            ll, tv, lv, dists = ll[order], tv[order], lv[order], dists[order]
+            _, uniq = np.unique(ll, return_index=True)
+            rgb_hits[vi][pi] = (ll[uniq], tv[uniq].astype(np.int64), lv[uniq].astype(np.float32), dists[uniq])
+            
+    print("  Ray intersection complete. Rendering views ...")
+
+    part_arrays =[]
+    for p in parts:
+        mesh   = p["mesh"]
+        has_uv = p["uv"] is not None
+        has_vc = p["vertex_colors"] is not None and len(p["vertex_colors"]) == len(mesh.vertices)
+        tex    = np.ascontiguousarray(p["texture"],       dtype=np.uint8)   if p["texture"]  is not None else np.zeros((1, 1, 3), dtype=np.uint8)
+        uv     = np.ascontiguousarray(p["uv"], dtype=np.float32)            if has_uv        else np.zeros((1, 3, 2), dtype=np.float32)
+        vc     = np.ascontiguousarray(p["vertex_colors"], dtype=np.uint8)   if has_vc        else np.zeros((1, 3), dtype=np.uint8)
+        part_arrays.append({
+            "verts":   np.ascontiguousarray(mesh.vertices,     dtype=np.float32),
+            "faces":   np.ascontiguousarray(mesh.faces,        dtype=np.int32),
+            "fnorms":  np.ascontiguousarray(mesh.face_normals, dtype=np.float32),
+            "tex": tex, "has_tex": p["texture"] is not None,
+            "uv":  uv,  "has_uv":  has_uv,
+            "vc":  vc,  "has_vc":  has_vc,
+        })
+
+    num_workers = min(num_views, max(1, os.cpu_count()))
+    _pool_rgb  =[np.zeros((H*W, 4), dtype=np.uint8)  for _ in range(num_workers)]
+    _pool_zbuf =[np.full( (H*W,),  np.inf, dtype=np.float32) for _ in range(num_workers)]
+    _pool_lock = threading.Lock()
+    _avail     = list(range(num_workers))
+
+    def _checkout():
+        while True:
+            with _pool_lock:
+                if _avail: return _avail.pop()
+            threading.Event().wait(0.001)
+
+    def _checkin(s):
+        with _pool_lock: _avail.append(s)
+
+    max_gripper_width_f32 = np.float32(export_options["max_gripper_width"])
+
+    # ---- Per-view render ----
+    def render_view(vi: int):
+        az, el = views[vi]
+        cam_pos, fwd, r_vi, cu_vi = cam_frames[vi]
+        
+        cam_pos_f32 = cam_pos.astype(np.float32)
+        fwd_f32     = fwd.astype(np.float32)
+        r_f32       = r_vi.astype(np.float32)
+        cu_f32      = cu_vi.astype(np.float32)
+
+        slot = _checkout()
+        rgb_buf = _pool_rgb[slot]
+        zbuf    = _pool_zbuf[slot]
+        try:
+            rgb_buf[:] = 0
+            zbuf[:]    = np.inf
+
+            for pi, pa in enumerate(part_arrays):
+                hit = rgb_hits[vi][pi]
+                if hit is None: continue
+                lids_v, tri_v, locs_v, penalized_dists = hit
+                _bary_shade_zbuffer(
+                    lids_v, tri_v, locs_v, penalized_dists,
+                    pa["fnorms"], pa["verts"], pa["faces"],
+                    pa["tex"], pa["has_tex"],
+                    pa["uv"],  pa["has_uv"],
+                    pa["vc"],  pa["has_vc"],
+                    fwd_f32, rgb_buf, zbuf, W,
+                )
+
+            hits = mass_hits[vi]
+            if hits:
+                c_idx  = np.concatenate([h[0] for h in hits])
+                c_dist = np.concatenate([h[1] for h in hits])
+                c_den  = np.concatenate([h[2] for h in hits])
+                c_norm = np.concatenate([h[3] for h in hits]) # Unpack Normals
+                order  = np.lexsort((c_dist, c_idx))
+                c_idx, c_dist, c_den, c_norm = c_idx[order], c_dist[order], c_den[order], c_norm[order]
+                
+                mass_flat = fast_accumulate_mass(c_idx, c_dist, c_den, H*W)
+                
+                flat_xy_f32    = flat_xy.astype(np.float32)
+                global_com_f32 = global_com.astype(np.float32)
+                weight_f32     = weight.astype(np.float32)
+                friction_f32   = np.float32(export_options["friction_coef"]) # Lấy hệ số ma sát
+                
+                # Render the 2D torque projection respecting width, continuous volume, AND friction cone
+                torque_flat_3d = fast_compute_midpoint_torque(
+                    c_idx, c_dist, c_norm, H*W, # Cấp array c_norm
+                    cam_pos_f32, fwd_f32, r_f32, cu_f32, flat_xy_f32,
+                    global_com_f32, weight_f32, min_span, max_gripper_width_f32,
+                    friction_f32 # Truyền tham số friction_coef
+                )
+            else:
+                mass_flat = np.zeros(H*W, dtype=np.float32)
+                torque_flat_3d = np.zeros((H*W, 3), dtype=np.float32)
+
+            areal_mass_map = mass_flat.reshape(H, W)
+            bg_mask = areal_mass_map >= 1e-4
+            
+            torque_3d_map = torque_flat_3d.reshape(H, W, 3)
+            torque_mag = np.linalg.norm(torque_3d_map, axis=-1)
+            
+            # Identify purely ungraspable pixels in the valid object silhouette 
+            ungraspable_mask = (torque_mag < 1e-6) & bg_mask
+
+            hm_bgra = _normalize_and_colormap(areal_mass_map, bg_mask)
+            torque_vis_bgra = _normalize_and_colormap(torque_mag, bg_mask, ungraspable_mask=ungraspable_mask)
+
+            if total_mass > 0 and areal_mass_map.max() > 0:
+                u_offset = np.dot(global_com - cam_pos, r_vi)
+                v_offset = np.dot(global_com - cam_pos, cu_vi)
+                u_com = int((u_offset / raw_extent + 0.5) * W)
+                v_com = int((-v_offset / raw_extent + 0.5) * H)
+                if 0 <= u_com < W and 0 <= v_com < H:
+                    cv2.drawMarker(hm_bgra, (u_com, v_com), (255, 255, 255, 255), cv2.MARKER_CROSS, 10, 1)
+                    cv2.drawMarker(torque_vis_bgra, (u_com, v_com), (255, 255, 255, 255), cv2.MARKER_CROSS, 10, 1)
+
+            rgb_out = rgb_buf.reshape(H, W, 4)
+            if export_options.get("areal_mass", True) and mass_dir:
+                cv2.imwrite(os.path.join(mass_dir,      f"{object_id}_areal_mass_az{az}_el{el}.png"), hm_bgra)
+            if export_options.get("torque_3d_map", True) and torque_tensor_dir:
+                np.save(os.path.join(torque_tensor_dir, f"{object_id}_torque_tensor_az{az}_el{el}.npy"), torque_3d_map)
+                cv2.imwrite(os.path.join(torque_vis_dir, f"{object_id}_torque_vis_az{az}_el{el}.png"), torque_vis_bgra)
+            if export_options.get("rgb",       True) and images_dir:
+                cv2.imwrite(os.path.join(images_dir,    f"{object_id}_rgb_az{az}_el{el}.png"), rgb_out)
+        finally:
+            _checkin(slot)
+    with ThreadPoolExecutor(max_workers=num_workers) as ex:
+        futures =[ex.submit(render_view, vi) for vi in range(num_views)]
+        for fut in futures: fut.result()
+
+    print(f"  Exported {num_views} views to '{base_out_dir}/'")
+    return True
