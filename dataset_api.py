@@ -248,6 +248,72 @@ def fast_accumulate_mass(ray_indices, distances, densities, num_rays):
         areal_mass[ray_id] += thick
     return areal_mass
 
+@njit(cache=True)
+def fast_compute_single_point_field(
+    ray_indices, distances, normals, num_rays,
+    cam_pos, fwd, r, cu, flat_xy,
+    global_com, weight
+):
+    """
+    Computes the Generalized Singular Contact Point Moment Field.
+    Instead of checking paired grasp constraints, it calculates the raw 
+    gravitational moment vector for every visible surface point.
+    """
+    # Initialize the torque field map (H*W, 3)
+    torque_map = np.zeros((num_rays, 3), dtype=np.float32)
+    n = len(ray_indices)
+    if n == 0:
+        return torque_map
+
+    cx, cy, cz = cam_pos[0], cam_pos[1], cam_pos[2]
+    fx, fy, fz = fwd[0], fwd[1], fwd[2]
+    rx, ry, rz = r[0], r[1], r[2]
+    ux, uy, uz = cu[0], cu[1], cu[2]
+    gcx, gcy, gcz = global_com[0], global_com[1], global_com[2]
+    wx, wy, wz = weight[0], weight[1], weight[2]
+
+    i = 0
+    while i < n:
+        ray_id = ray_indices[i]
+        
+        # In a generalized field, we calculate the torque at the exact 
+        # point of intersection (e.g., the entry/visible surface point)
+        d_point = distances[i] 
+
+        # Calculate exact 3D coordinates of this single contact point
+        x_off = flat_xy[ray_id, 0]
+        y_off = flat_xy[ray_id, 1]
+        orig_x = cx + x_off * rx + y_off * ux
+        orig_y = cy + x_off * ry + y_off * uy
+        orig_z = cz + x_off * rz + y_off * uz
+
+        p_x = orig_x + d_point * fx
+        p_y = orig_y + d_point * fy
+        p_z = orig_z + d_point * fz
+
+        # Single Point Lever Arm: (COM - Contact_Point)
+        lv_x = gcx - p_x
+        lv_y = gcy - p_y
+        lv_z = gcz - p_z
+
+        # Cross Product: Torque = Lever_Arm x Weight
+        tx = lv_y * wz - lv_z * wy
+        ty = lv_z * wx - lv_x * wz
+        tz = lv_x * wy - lv_y * wx
+
+        # Assign to map (only updating if it's the first hit/visible surface)
+        # Note: If exporting 3D PLYs, you'd export this for every vertex instead of pixels
+        if torque_map[ray_id, 0] == 0 and torque_map[ray_id, 1] == 0 and torque_map[ray_id, 2] == 0:
+            torque_map[ray_id, 0] = tx
+            torque_map[ray_id, 1] = ty
+            torque_map[ray_id, 2] = tz
+            
+        # Skip to the next ray (if only generating the visible surface map)
+        start = i
+        while i < n and ray_indices[i] == ray_id:
+            i += 1
+
+    return torque_map
 
 @njit(cache=True)
 def fast_compute_midpoint_torque(
@@ -695,137 +761,49 @@ def run_pipeline(
     # if weight[2] >= 0:
     #     raise ValueError("Gravity misconfiguration: weight vector has non-negative Z component.")
 
-    # ---- 3D Torque PLY (Kinematically Constrained Grasp) ----
+# ---- 3D Torque PLY (Kinematically Constrained Grasp) ----
+# ---- 3D Torque PLY (Generalized Singular Contact Point Field) ----
     if export_options.get("3d_torque", True) and torque_3d_path:
-        print("  Calculating Kinematically & Frictionally Constrained Torque for 3D PLY...")
+        print("  Calculating Generalized Singular Contact Point Torque for 3D PLY...")
         
-        scene_mesh = trimesh.util.concatenate([p["mesh"] for p in parts])
-        try:
-            ix_scene = trimesh.ray.ray_pyembree.RayMeshIntersector(scene_mesh)
-        except Exception:
-            ix_scene = trimesh.ray.ray_triangle.RayMeshIntersector(scene_mesh)
-
-        mags_list =[]
-        vecs_list = []  #[FIX-5]
-
-        max_gripper_width = export_options["max_gripper_width"]
-        friction_coef = export_options["friction_coef"]
-        spike_threshold = export_options["spike_threshold"]
-        
-        # THÊM MỚI: Tính threshold chuẩn vật lý
-        cosine_threshold = 1.0 / math.sqrt(1.0 + friction_coef**2)
-
+        # 1. SUBDIVIDE ALL PARTS (Kept for high-resolution smooth color gradients)
+        sub_meshes = []
         for p in parts:
-            m = p["mesh"]
-            # Push origins slightly outside to guarantee first hit is entry, second is exit
-            ray_directions = -m.vertex_normals
-            origins = m.vertices + ray_directions * 1e-4  # offset along ray, not normal
-            vectors = ray_directions
-
-            #[FIX-4] Local Curvature / Spike Check with Surface Area
-            is_graspable = np.ones(len(m.vertices), dtype=bool)
-            g_dir = np.array([0., -1., 0.])  # normalized gravity direction
-            grasp_gravity_alignment = np.abs(vectors @ g_dir)  # cos(angle) with gravity
-            parallel_to_gravity = grasp_gravity_alignment > 0.85  # ~32° threshold
-            is_graspable[parallel_to_gravity] = False
+            m = p["mesh"].copy()
+            target_edge_length = raw_extent * 0.02 
             try:
-                vf = m.vertex_faces
-                valid_vf = vf >= 0
-                fn_safe = np.vstack([m.face_normals,[0, 0, 0]])
-                vf_safe = np.where(valid_vf, vf, len(m.face_normals))
-                adjacent_normals = fn_safe[vf_safe]
-                vn_expanded = m.vertex_normals[:, None, :]
-                
-                dots = np.sum(adjacent_normals * vn_expanded, axis=2)
-                dots = np.where(valid_vf, dots, 1.0)
-                min_dots = np.min(dots, axis=1)
-
-                # Local area computation to robustly filter micro-spikes
-                face_areas = m.area_faces
-                vertex_area = np.zeros(len(m.vertices))
-                np.add.at(vertex_area, m.faces[:, 0], face_areas / 3.0)
-                np.add.at(vertex_area, m.faces[:, 1], face_areas / 3.0)
-                np.add.at(vertex_area, m.faces[:, 2], face_areas / 3.0)
-
-                median_area = np.median(vertex_area)
-                if median_area > 0:
-                    area_ratio = vertex_area / median_area
-                else:
-                    area_ratio = np.ones_like(vertex_area)
-
-                is_graspable = (min_dots > spike_threshold) & (vertex_area > 1e-8)
+                v, f = trimesh.remesh.subdivide_to_size(m.vertices, m.faces, max_edge=target_edge_length)
+                m = trimesh.Trimesh(vertices=v, faces=f, process=False)
+                m.fix_normals()
             except Exception:
                 pass
+            sub_meshes.append(m)
 
-            hit_locs, hit_rays, hit_tris = ix_scene.intersects_location(origins, vectors, multiple_hits=True)
-            
-            pivots = m.vertices.copy()
-            valid_grasps = np.zeros(len(m.vertices), dtype=bool)
-            
-            if len(hit_rays) > 0:
-                hit_dists = np.linalg.norm(hit_locs - origins[hit_rays], axis=1)
-                
-                # Sort hits by distance for each ray
-                order = np.lexsort((hit_dists, hit_rays))
-                sorted_rays = hit_rays[order]
-                sorted_locs = hit_locs[order]
-                sorted_dists = hit_dists[order]
-                sorted_tris = hit_tris[order]
-                
-                uniq_rays, first_indices = np.unique(sorted_rays, return_index=True)
+        mags_list = []
+        vecs_list = []
 
-                # Prep arrays for the JIT kernel
-                sorted_normals = scene_mesh.face_normals[sorted_tris].astype(np.float32)
-                ray_dirs = vectors[uniq_rays].astype(np.float32)
-                cosine_threshold_f32 = np.float32(cosine_threshold)
-                max_gripper_width_f32 = np.float32(max_gripper_width)
-
-                # [FIX-1, 2, 3 Revamped] Physics-Aware Backwards Traversal
-                valid_hits_mask, exit_indices = fast_find_physics_aware_exits(
-                    sorted_dists, sorted_normals, first_indices, ray_dirs,
-                    cosine_threshold_f32, min_span, max_gripper_width_f32
-                )
-                
-                # Extract valid rays and their precise entry/exit locations
-                active_rays = uniq_rays[valid_hits_mask]
-                active_entry_locs = sorted_locs[first_indices][valid_hits_mask]
-                active_exit_locs = sorted_locs[exit_indices][valid_hits_mask]
-                
-                # Intersect with Spike check [FIX-4]
-                final_mask = is_graspable[active_rays]
-                final_rays = active_rays[final_mask]
-                final_entry_locs = active_entry_locs[final_mask]
-                final_exit_locs = active_exit_locs[final_mask]
-                
-                pivots[final_rays] = (final_entry_locs + final_exit_locs) / 2.0
-                valid_grasps[final_rays] = True
+        # 2. CALCULATE THE GENERALIZED FIELD FOR EVERY VERTEX
+        for m in sub_meshes:
+            # In the generalized theory, the pivot is exactly the surface vertex
+            pivots = m.vertices
             
+            # The lever arm is the vector from the surface vertex to the COM
             lever_arms = global_com - pivots
+            
+            # Torque = Lever Arm x Weight
             torques_3d = np.cross(lever_arms, weight)
             
-            # [FIX 4] Apply Torsional Slip check to PLY export
-            # ray_dirs_active = ray_dirs[valid_hits_mask][final_mask]
-            # t_torsional = np.abs(np.sum(torques_3d[final_rays] * ray_dirs_active, axis=1))
-            # t_total = np.linalg.norm(torques_3d[final_rays], axis=1)
-            # t_total[t_total < 1e-6] = 1.0 # Prevent division by zero
-            
-            # unstable_mask = (t_torsional / t_total) > 0.5
-            # unstable_rays = final_rays[unstable_mask]
-            # valid_grasps[unstable_rays] = False # Mark torsional slips as ungraspable
-            
+            # Calculate magnitudes
             mags = np.linalg.norm(torques_3d, axis=1)
-            mags[~valid_grasps] = -1.0 # Explicitly mark ungraspable regions
             
             mags_list.append(mags)
-            vecs_list.append(torques_3d)
+            vecs_list.append(torques_3d) # Keep the raw 3D vectors for ML export
             
+        # 3. NORMALIZE AND APPLY COLORMAP
         all_mags = np.concatenate(mags_list)
-        valid_mags = all_mags[all_mags >= 0]
-        if len(valid_mags) > 0:
-            gmin, gmax = valid_mags.min(), valid_mags.max()
-        else:
-            gmin, gmax = 0.0, 1.0
-        grng = gmax - gmin
+        # No invalid/ungraspable grasps in a generalized field!
+        gmin, gmax = all_mags.min(), all_mags.max()
+        grng = gmax - gmin if (gmax - gmin) > 1e-6 else 1.0
         
         try:
             import matplotlib as mpl
@@ -838,22 +816,12 @@ def run_pipeline(
                 import copy, matplotlib.pyplot as plt
                 cmap = copy.copy(plt.get_cmap("viridis"))
         
-        cmap.set_under("black") # Ungraspable regions painted pitch black
-        
-        av, af, ac = [], [],[]
+        av, af, ac = [], [], []
         off = 0
-        for p, mags in zip(parts, mags_list):
-            m = p["mesh"]
-            valid = mags >= 0
-            nm = np.zeros(len(mags), dtype=np.float64)
-            
-            if grng > 1e-6:
-                nm[valid] = (mags[valid] - gmin) / grng
-            else:
-                nm[valid] = 0.5
-
+        for m, mags in zip(sub_meshes, mags_list):
+            nm = (mags - gmin) / grng
             rgba = cmap(nm)
-            rgba[~valid] = [0.0, 0.0, 0.0, 1.0]  # ← explicitly black, bypass cmap clipping
+            
             ac.append((rgba[:, :3] * 255).astype("uint8"))
             av.append(m.vertices)
             af.append(m.faces + off)
@@ -865,14 +833,14 @@ def run_pipeline(
         tm = trimesh.Trimesh(vertices=cv_v, faces=np.vstack(af), process=False)
         tm.visual = trimesh.visual.ColorVisuals(mesh=tm, vertex_colors=np.hstack([cc, np.full((len(cc),1), 255, dtype="uint8")]))
         tm.export(torque_3d_path)
-        print(f"  Exported 3D torque PLY -> {torque_3d_path}")
+        print(f"  Exported Generalized 3D torque PLY -> {torque_3d_path}")
         
-        # [FIX-5] Export Vector Fields directly
+        # [FIX-5] Export the actual Vector Field directly for Neural Network training
         all_vecs = np.concatenate(vecs_list)
         vector_path = torque_3d_path.replace(".ply", "_vectors.npy")
         np.save(vector_path, all_vecs)
-        print(f"  Exported 3D torque vectors -> {vector_path}")
-
+        print(f"  Exported Generalized 3D torque vectors -> {vector_path}")
+        
     # ---- Raw OBJ export with pre-allocated vertex array ----
     if export_options.get("3d_rgb", True) and raw_obj_dir:
         print("  Exporting raw textured OBJ...")
