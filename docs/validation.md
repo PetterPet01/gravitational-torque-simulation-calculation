@@ -14,7 +14,7 @@ Optional verification scripts:
   regression scenarios.
 - `verify_dataset_api_advanced.py` covers richer contact cases.
 - `verify_dataset_api_rims.py` covers rim-like geometry.
-- `verify_dataset_api_tangential.py` covers tangential/friction behavior.
+- `verify_dataset_api_tangential.py` covers smooth tangential perturbations.
 
 Full pipeline validation requires a local PhysX Mobility dataset. A practical
 smoke test is:
@@ -24,5 +24,6 @@ python3 select_object.py --id 100013
 ```
 
 Confirm that the object output directory contains RGB images, areal mass maps,
-torque tensor `.npy` files, torque visualization images, raw OBJ geometry,
-torque PLY geometry, and generalized torque vector `.npy` output.
+generalized single-contact torque tensor `.npy` files, torque visualization
+images, raw OBJ geometry, torque PLY geometry, and generalized torque vector
+`.npy` output.

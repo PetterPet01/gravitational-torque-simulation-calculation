@@ -17,15 +17,10 @@ Performance architecture (v3/v4):
                  full 256x256 images (4 small launches per view).
                  Gracefully falls back to NumPy/OpenCV on CPU-only machines.
 
-Physics Constraints (v5):
-  [FIX-1] Friction Cone: Antipodal surface normal alignment threshold evaluates 
-          BOTH entry and exit contact points.
-  [FIX-2] Gripper Width: Strict upper bound on grasp span (e.g. 85mm).
-  [FIX-3] Continuous Volume: Strictly evaluates the first continuous internal chord 
-          to solve the empty-space phantom grasp on non-convex/U-shapes.
-  [FIX-4] Spike Filter: Rejects vertices with extreme local normal variance and
-          negligible surface area.
-  [FIX-5] Vector Output: Exports full (N, 3) torque vectors for downstream ML.
+Generalized torque model:
+  Every exported torque vector is the single-contact gravitational moment
+  tau = (COM - contact_point) x weight. The 2D torque tensors use the first
+  visible ray hit per pixel, and the 3D PLY/vector export uses mesh vertices.
 """
 
 import os
@@ -61,58 +56,17 @@ class _null_ctx:
     def __exit__(self, *_): pass
 
 
+def compute_single_contact_torque(contact_points, global_com, weight):
+    """Return tau = (COM - contact_point) x weight for one or many points."""
+    points = np.asarray(contact_points, dtype=np.float64)
+    com = np.asarray(global_com, dtype=np.float64)
+    force = np.asarray(weight, dtype=np.float64)
+    return np.cross(com - points, force)
+
+
 # ---------------------------------------------------------------------------
 # Numba JIT kernels — all hot-path pixel work on CPU
 # ---------------------------------------------------------------------------
-
-@njit(cache=True)
-def fast_find_physics_aware_exits(
-    sorted_dists, sorted_normals, first_indices, ray_dirs, 
-    cosine_threshold, min_span, max_gripper_width
-):
-    n_rays = len(first_indices)
-    n_hits = len(sorted_dists)
-    
-    valid_mask = np.zeros(n_rays, dtype=np.bool_)
-    exit_indices = np.zeros(n_rays, dtype=np.int64)
-    
-    for i in range(n_rays):
-        start = first_indices[i]
-        end = first_indices[i+1] if i + 1 < n_rays else n_hits
-        
-        d_min = sorted_dists[start]
-        n_min = sorted_normals[start]
-        rd = ray_dirs[i]
-        
-        # [FIX 2] Use abs() to gracefully handle inverted CAD normals
-        align_entry = -rd[0]*n_min[0] - rd[1]*n_min[1] - rd[2]*n_min[2]
-        if abs(align_entry) <= cosine_threshold:
-            continue
-            
-        found = False
-        # [FIX 3] Forwards Traversal strictly enforces continuous volume (No Phantom Grasps)
-        for j in range(start + 1, end):
-            d_max = sorted_dists[j]
-            span = d_max - d_min
-            
-            if span > max_gripper_width:
-                break # Too wide, and since we are moving forwards, it will only get wider. Abort.
-                
-            if span < min_span:
-                continue # Skip micro-intersections
-                
-            n_max = sorted_normals[j]
-            align_exit = rd[0]*n_max[0] + rd[1]*n_max[1] + rd[2]*n_max[2]
-            
-            if abs(align_exit) > cosine_threshold:
-                exit_indices[i] = j
-                found = True
-                break # Found the FIRST valid exit. Continuous volume guaranteed!
-                
-        if found:
-            valid_mask[i] = True
-            
-    return valid_mask, exit_indices
 
 @njit(cache=True)
 def _bary_shade_zbuffer(
@@ -250,16 +204,15 @@ def fast_accumulate_mass(ray_indices, distances, densities, num_rays):
 
 @njit(cache=True)
 def fast_compute_single_point_field(
-    ray_indices, distances, normals, num_rays,
+    ray_indices, distances, num_rays,
     cam_pos, fwd, r, cu, flat_xy,
     global_com, weight
 ):
     """
-    Computes the Generalized Singular Contact Point Moment Field.
-    Instead of checking paired grasp constraints, it calculates the raw 
-    gravitational moment vector for every visible surface point.
+    Compute the generalized single-contact moment field.
+    Inputs must be sorted by (ray index, distance); the first hit per ray is
+    treated as that pixel's visible contact point.
     """
-    # Initialize the torque field map (H*W, 3)
     torque_map = np.zeros((num_rays, 3), dtype=np.float32)
     n = len(ray_indices)
     if n == 0:
@@ -275,12 +228,8 @@ def fast_compute_single_point_field(
     i = 0
     while i < n:
         ray_id = ray_indices[i]
-        
-        # In a generalized field, we calculate the torque at the exact 
-        # point of intersection (e.g., the entry/visible surface point)
-        d_point = distances[i] 
+        d_point = distances[i]
 
-        # Calculate exact 3D coordinates of this single contact point
         x_off = flat_xy[ray_id, 0]
         y_off = flat_xy[ray_id, 1]
         orig_x = cx + x_off * rx + y_off * ux
@@ -296,124 +245,16 @@ def fast_compute_single_point_field(
         lv_y = gcy - p_y
         lv_z = gcz - p_z
 
-        # Cross Product: Torque = Lever_Arm x Weight
         tx = lv_y * wz - lv_z * wy
         ty = lv_z * wx - lv_x * wz
         tz = lv_x * wy - lv_y * wx
-
-        # Assign to map (only updating if it's the first hit/visible surface)
-        # Note: If exporting 3D PLYs, you'd export this for every vertex instead of pixels
-        if torque_map[ray_id, 0] == 0 and torque_map[ray_id, 1] == 0 and torque_map[ray_id, 2] == 0:
-            torque_map[ray_id, 0] = tx
-            torque_map[ray_id, 1] = ty
-            torque_map[ray_id, 2] = tz
-            
-        # Skip to the next ray (if only generating the visible surface map)
-        start = i
-        while i < n and ray_indices[i] == ray_id:
-            i += 1
-
-    return torque_map
-
-@njit(cache=True)
-def fast_compute_midpoint_torque(
-    ray_indices, distances, normals, num_rays,
-    cam_pos, fwd, r, cu, flat_xy,
-    global_com, weight, min_span, max_gripper_width, friction_coef
-):
-    """
-    Computes the physically constrained 2-point parallel jaw gravitational torque for every ray.
-    Evaluates chords backwards to strictly enforce gripper width, void physics, and friction cones.
-    """
-    torque_map = np.zeros((num_rays, 3), dtype=np.float32)
-    n = len(ray_indices)
-    if n == 0:
-        return torque_map
-
-    cx, cy, cz = cam_pos[0], cam_pos[1], cam_pos[2]
-    fx, fy, fz = fwd[0], fwd[1], fwd[2]
-    rx, ry, rz = r[0], r[1], r[2]
-    ux, uy, uz = cu[0], cu[1], cu[2]
-    gcx, gcy, gcz = global_com[0], global_com[1], global_com[2]
-    wx, wy, wz = weight[0], weight[1], weight[2]
-
-    cosine_threshold = 1.0 / math.sqrt(1.0 + friction_coef**2)
-
-    i = 0
-    while i < n:
-        ray_id = ray_indices[i]
-        start = i
-        while i < n and ray_indices[i] == ray_id:
-            i += 1
-        end = i
-
-        if (end - start) < 2:
-            continue
-            
-        d_min = distances[start]
-        n_min = normals[start]
-
-        # [FIX-1] Entry Friction Cone Validation
-        # Entry
-        align_entry = -fx * n_min[0] - fy * n_min[1] - fz * n_min[2]
-        if abs(align_entry) <= cosine_threshold:   # add abs, use <= like 3D version
-            continue
-
-        # [FIX-2 & 3] Physics-Aware Backwards Traversal
-        d_mid = -1.0
-        idx = end - 1
-        while idx > start:
-            d_max = distances[idx]
-            span = d_max - d_min
-            
-            if span > max_gripper_width:
-                idx -= 1
-                continue
-                
-            if span < min_span:
-                break
-                
-            n_max = normals[idx]
-            # Exit
-            align_exit = fx * n_max[0] + fy * n_max[1] + fz * n_max[2]
-            if abs(align_exit) > cosine_threshold:         # add abs
-                d_mid = (d_min + d_max) / 2.0
-                break
-            idx -= 1
-        
-        if d_mid < 0:
-            continue
-
-        x_off = flat_xy[ray_id, 0]
-        y_off = flat_xy[ray_id, 1]
-        orig_x = cx + x_off * rx + y_off * ux
-        orig_y = cy + x_off * ry + y_off * uy
-        orig_z = cz + x_off * rz + y_off * uz
-
-        p_mid_x = orig_x + d_mid * fx
-        p_mid_y = orig_y + d_mid * fy
-        p_mid_z = orig_z + d_mid * fz
-
-        lv_x = gcx - p_mid_x
-        lv_y = gcy - p_mid_y
-        lv_z = gcz - p_mid_z
-
-        tx = lv_y * wz - lv_z * wy
-        ty = lv_z * wx - lv_x * wz
-        tz = lv_x * wy - lv_y * wx
-
-        # [FIX 4] Torsional Slip Validation
-        # torque_torsional_mag = abs(tx * fx + ty * fy + tz * fz)
-        # total_torque_mag = math.sqrt(tx**2 + ty**2 + tz**2)
-        
-        # If >50% of the torque is purely twisting around the pinch axis, 
-        # a standard parallel jaw gripper will drop it.
-        # if total_torque_mag > 1e-6 and (torque_torsional_mag / total_torque_mag) > 0.5:
-        #     continue
 
         torque_map[ray_id, 0] = tx
         torque_map[ray_id, 1] = ty
         torque_map[ray_id, 2] = tz
+
+        while i < n and ray_indices[i] == ray_id:
+            i += 1
 
     return torque_map
 
@@ -425,16 +266,7 @@ def _warmup_numba():
     d_v   = np.zeros((3,3),   dtype=np.float32)
     d_f   = np.zeros((1,3),   dtype=np.int32)
     d_fn  = np.zeros((1,3),   dtype=np.float32)
-    
-    fast_find_physics_aware_exits(
-        np.array([0.1, 0.5], dtype=np.float32),
-        np.zeros((2, 3), dtype=np.float32),
-        np.array([0], dtype=np.int64),
-        np.zeros((1, 3), dtype=np.float32),
-        np.float32(0.5),
-        np.float32(1e-4),
-        np.float32(0.085)
-    )
+
     _bary_shade_zbuffer(
         np.array([0], dtype=np.int64),
         np.array([0], dtype=np.int64),
@@ -453,21 +285,17 @@ def _warmup_numba():
         np.array([1000.0], dtype=np.float32),
         1,
     )
-    fast_compute_midpoint_torque(
-        np.array([0, 0], dtype=np.int64),
-        np.array([0.1, 0.5], dtype=np.float32),
-        np.zeros((2, 3), dtype=np.float32),
+    fast_compute_single_point_field(
+        np.array([0], dtype=np.int64),
+        np.array([0.1], dtype=np.float32),
         1,
         np.zeros(3, dtype=np.float32),
-        np.zeros(3, dtype=np.float32),
-        np.zeros(3, dtype=np.float32),
-        np.zeros(3, dtype=np.float32),
+        np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        np.array([0.0, 1.0, 0.0], dtype=np.float32),
+        np.array([0.0, 0.0, 1.0], dtype=np.float32),
         np.zeros((1, 2), dtype=np.float32),
         np.zeros(3, dtype=np.float32),
-        np.zeros(3, dtype=np.float32),
-        np.float32(1e-4),
-        np.float32(0.085),
-        np.float32(0.5)
+        np.array([0.0, -9.81, 0.0], dtype=np.float32),
     )
 
 # ---------------------------------------------------------------------------
@@ -485,14 +313,14 @@ def _apply_colormap_turbo(gray_u8: np.ndarray):
     return cv2.applyColorMap(gray_u8, cv2.COLORMAP_TURBO)
 
 
-def _normalize_and_colormap(float_map: np.ndarray, bg_mask: np.ndarray, ungraspable_mask: np.ndarray = None):
-    """Safely normalizes valid regions and explicitly paints ungraspable regions black."""
+def _normalize_and_colormap(float_map: np.ndarray, bg_mask: np.ndarray):
+    """Normalize valid pixels and render background as transparent."""
     import cv2
     norm = np.zeros_like(float_map, dtype=np.uint8)
-    
-    valid_mask = bg_mask & ~(ungraspable_mask if ungraspable_mask is not None else np.zeros_like(bg_mask))
+
+    valid_mask = bg_mask
     valid_pixels = float_map[valid_mask]
-    
+
     if valid_pixels.size > 0 and valid_pixels.max() > 1e-6:
         v_min, v_max = valid_pixels.min(), valid_pixels.max()
         if v_max > v_min:
@@ -504,8 +332,6 @@ def _normalize_and_colormap(float_map: np.ndarray, bg_mask: np.ndarray, ungraspa
     bgr  = _apply_colormap_turbo(norm)
     bgra = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)
     bgra[~bg_mask] = 0
-    if ungraspable_mask is not None:
-        bgra[ungraspable_mask] =[0, 0, 0, 255]  # Flag ungraspable regions
     return bgra
 
 
@@ -688,14 +514,7 @@ def run_pipeline(
             "rgb": True, 
             "3d_rgb": True, 
             "3d_torque": True,
-            "max_gripper_width": 1.2,   # Set to a huge number so everything fits
-            "friction_coef": 2.0,       # Allow perfectly slipping grazing angles
-            "spike_threshold": 0.1      # Disable geometry filtering
         }
-    else:
-        export_options.setdefault("max_gripper_width", 1.2)
-        export_options.setdefault("friction_coef", 0.8)
-        export_options.setdefault("spike_threshold", 0.1)
 
     _warmup_numba()
 
@@ -753,16 +572,11 @@ def run_pipeline(
     
     raw_extent = float(np.max(bbox_max - bbox_min))
     extent = raw_extent * 1.2                 
-    min_span = np.float32(raw_extent * 1e-4)  
 
     g_vec = np.array([0., -9.81, 0.])
     weight = total_mass * g_vec
-    
-    # if weight[2] >= 0:
-    #     raise ValueError("Gravity misconfiguration: weight vector has non-negative Z component.")
 
-# ---- 3D Torque PLY (Kinematically Constrained Grasp) ----
-# ---- 3D Torque PLY (Generalized Singular Contact Point Field) ----
+    # ---- 3D Torque PLY (Generalized Singular Contact Point Field) ----
     if export_options.get("3d_torque", True) and torque_3d_path:
         print("  Calculating Generalized Singular Contact Point Torque for 3D PLY...")
         
@@ -784,24 +598,15 @@ def run_pipeline(
 
         # 2. CALCULATE THE GENERALIZED FIELD FOR EVERY VERTEX
         for m in sub_meshes:
-            # In the generalized theory, the pivot is exactly the surface vertex
             pivots = m.vertices
-            
-            # The lever arm is the vector from the surface vertex to the COM
-            lever_arms = global_com - pivots
-            
-            # Torque = Lever Arm x Weight
-            torques_3d = np.cross(lever_arms, weight)
-            
-            # Calculate magnitudes
+            torques_3d = compute_single_contact_torque(pivots, global_com, weight)
             mags = np.linalg.norm(torques_3d, axis=1)
             
             mags_list.append(mags)
-            vecs_list.append(torques_3d) # Keep the raw 3D vectors for ML export
+            vecs_list.append(torques_3d)
             
         # 3. NORMALIZE AND APPLY COLORMAP
         all_mags = np.concatenate(mags_list)
-        # No invalid/ungraspable grasps in a generalized field!
         gmin, gmax = all_mags.min(), all_mags.max()
         grng = gmax - gmin if (gmax - gmin) > 1e-6 else 1.0
         
@@ -815,32 +620,31 @@ def run_pipeline(
             except Exception:
                 import copy, matplotlib.pyplot as plt
                 cmap = copy.copy(plt.get_cmap("viridis"))
-        
+
         av, af, ac = [], [], []
         off = 0
         for m, mags in zip(sub_meshes, mags_list):
             nm = (mags - gmin) / grng
             rgba = cmap(nm)
-            
+
             ac.append((rgba[:, :3] * 255).astype("uint8"))
             av.append(m.vertices)
             af.append(m.faces + off)
             off += len(m.vertices)
-            
+
         cv_v = np.vstack(av)
         cc = np.vstack(ac)
-        
+
         tm = trimesh.Trimesh(vertices=cv_v, faces=np.vstack(af), process=False)
         tm.visual = trimesh.visual.ColorVisuals(mesh=tm, vertex_colors=np.hstack([cc, np.full((len(cc),1), 255, dtype="uint8")]))
         tm.export(torque_3d_path)
         print(f"  Exported Generalized 3D torque PLY -> {torque_3d_path}")
-        
-        # [FIX-5] Export the actual Vector Field directly for Neural Network training
+
         all_vecs = np.concatenate(vecs_list)
         vector_path = torque_3d_path.replace(".ply", "_vectors.npy")
         np.save(vector_path, all_vecs)
         print(f"  Exported Generalized 3D torque vectors -> {vector_path}")
-        
+
     # ---- Raw OBJ export with pre-allocated vertex array ----
     if export_options.get("3d_rgb", True) and raw_obj_dir:
         print("  Exporting raw textured OBJ...")
@@ -950,47 +754,11 @@ def run_pipeline(
             sel = vids == vi
             if not sel.any(): continue
             _, fwd, _, _ = cam_frames[vi]
-            lv = loc_all[sel]; ll = lids[sel]; tv = tri_all[sel]
+            lv = loc_all[sel]; ll = lids[sel]
             orig_v = mega_origins[vi*rays_per_view + ll]
             dists  = np.einsum("ij,j->i", lv - orig_v, fwd).astype(np.float32)
             dens   = np.full(int(sel.sum()), p["density"], dtype=np.float32)
-            # Interpolate vertex normals at the hit location for smooth friction-cone tests
-            v0 = mesh.vertices[mesh.faces[tv, 0]]
-            v1 = mesh.vertices[mesh.faces[tv, 1]]
-            v2 = mesh.vertices[mesh.faces[tv, 2]]
-            n0 = mesh.vertex_normals[mesh.faces[tv, 0]]
-            n1 = mesh.vertex_normals[mesh.faces[tv, 1]]
-            n2 = mesh.vertex_normals[mesh.faces[tv, 2]]
-
-            # Barycentric weights (re-use the same math as your shader)
-            e1 = v1 - v0
-            e2 = v2 - v0
-            dp = lv - v0
-            d00 = np.einsum('ij,ij->i', e1, e1)
-            d01 = np.einsum('ij,ij->i', e1, e2)
-            d11 = np.einsum('ij,ij->i', e2, e2)
-            d20 = np.einsum('ij,ij->i', dp, e1)
-            d21 = np.einsum('ij,ij->i', dp, e2)
-            denom = d00*d11 - d01*d01
-            denom = np.where(np.abs(denom) < 1e-12, 1e-12, denom)  # guard degenerate triangles
-            bv = (d11*d20 - d01*d21) / denom
-            bw = (d00*d21 - d01*d20) / denom
-            bu = 1.0 - bv - bw
-
-            # ← ADD THIS BLOCK
-            bu = np.clip(bu, 0.0, 1.0)
-            bv = np.clip(bv, 0.0, 1.0)
-            bw = np.clip(bw, 0.0, 1.0)
-
-            s = bu + bv + bw
-            s = np.where(s < 1e-9, 1.0, s)   # guard zero-sum (fully degenerate)
-            bu /= s; bv /= s; bw /= s
-
-            norms = (bu[:,None]*n0 + bv[:,None]*n1 + bw[:,None]*n2).astype(np.float32)
-            norms_mag = np.linalg.norm(norms, axis=1, keepdims=True)
-            norms_mag = np.where(norms_mag < 1e-9, 1.0, norms_mag)
-            norms /= norms_mag                # ← renormalize: interpolated normals must be unit vectors
-            mass_hits[vi].append((ll, dists, dens, norms))
+            mass_hits[vi].append((ll, dists, dens))
 
         has_uv_map = p["texture"] is not None and p["uv"] is not None
         if has_uv_map:
@@ -1050,8 +818,6 @@ def run_pipeline(
     def _checkin(s):
         with _pool_lock: _avail.append(s)
 
-    max_gripper_width_f32 = np.float32(export_options["max_gripper_width"])
-
     # ---- Per-view render ----
     def render_view(vi: int):
         az, el = views[vi]
@@ -1087,23 +853,19 @@ def run_pipeline(
                 c_idx  = np.concatenate([h[0] for h in hits])
                 c_dist = np.concatenate([h[1] for h in hits])
                 c_den  = np.concatenate([h[2] for h in hits])
-                c_norm = np.concatenate([h[3] for h in hits]) # Unpack Normals
                 order  = np.lexsort((c_dist, c_idx))
-                c_idx, c_dist, c_den, c_norm = c_idx[order], c_dist[order], c_den[order], c_norm[order]
+                c_idx, c_dist, c_den = c_idx[order], c_dist[order], c_den[order]
                 
                 mass_flat = fast_accumulate_mass(c_idx, c_dist, c_den, H*W)
                 
                 flat_xy_f32    = flat_xy.astype(np.float32)
                 global_com_f32 = global_com.astype(np.float32)
                 weight_f32     = weight.astype(np.float32)
-                friction_f32   = np.float32(export_options["friction_coef"]) # Lấy hệ số ma sát
                 
-                # Render the 2D torque projection respecting width, continuous volume, AND friction cone
-                torque_flat_3d = fast_compute_midpoint_torque(
-                    c_idx, c_dist, c_norm, H*W, # Cấp array c_norm
+                torque_flat_3d = fast_compute_single_point_field(
+                    c_idx, c_dist, H*W,
                     cam_pos_f32, fwd_f32, r_f32, cu_f32, flat_xy_f32,
-                    global_com_f32, weight_f32, min_span, max_gripper_width_f32,
-                    friction_f32 # Truyền tham số friction_coef
+                    global_com_f32, weight_f32,
                 )
             else:
                 mass_flat = np.zeros(H*W, dtype=np.float32)
@@ -1114,12 +876,9 @@ def run_pipeline(
             
             torque_3d_map = torque_flat_3d.reshape(H, W, 3)
             torque_mag = np.linalg.norm(torque_3d_map, axis=-1)
-            
-            # Identify purely ungraspable pixels in the valid object silhouette 
-            ungraspable_mask = (torque_mag < 1e-6) & bg_mask
 
             hm_bgra = _normalize_and_colormap(areal_mass_map, bg_mask)
-            torque_vis_bgra = _normalize_and_colormap(torque_mag, bg_mask, ungraspable_mask=ungraspable_mask)
+            torque_vis_bgra = _normalize_and_colormap(torque_mag, bg_mask)
 
             if total_mass > 0 and areal_mass_map.max() > 0:
                 u_offset = np.dot(global_com - cam_pos, r_vi)

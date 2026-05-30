@@ -1,53 +1,48 @@
-import numpy as np
-import math
 import unittest
 
-class TestTorsionalArtifacts(unittest.TestCase):
-    """
-    Proves that low-poly CAD mesh triangulation causes microscopic tangential 
-    deflections, which artificially trigger the Torsional Slip rejection filter,
-    resulting in vertical black stripes.
-    """
+import numpy as np
 
-    def test_tangential_mesh_deflection(self):
-        # 1. Ideal Grasp (Ray goes perfectly straight through the center)
-        com = np.array([0.0, 0.1, 0.0])      # Center of mass
-        weight = np.array([0.0, -9.81, 0.0]) # Gravity
-        
-        # Ray straight along X axis
-        ray_dir = np.array([-1.0, 0.0, 0.0])
-        entry_pt = np.array([0.05, 0.0, 0.0])  
-        
-        # IDEAL EXIT: Exactly opposite
-        ideal_exit_pt = np.array([-0.05, 0.0, 0.0])
-        ideal_pivot = (entry_pt + ideal_exit_pt) / 2.0  # Midpoint is [0,0,0]
-        
-        ideal_lever = com - ideal_pivot # [0.0, 0.1, 0.0]
-        ideal_torque = np.cross(ideal_lever, weight) # Torque is purely [0,0,0]
-        ideal_torsion = abs(np.dot(ideal_torque, ray_dir))
-        
-        # 2. Deflected Grasp (Ray hits a zigzag triangle, deflecting it 1mm sideways)
-        deflected_exit_pt = np.array([-0.05, 0.0, 0.002]) # Deflected 2mm in Z
-        deflected_pivot = (entry_pt + deflected_exit_pt) / 2.0 # Midpoint is [0, 0, 0.001]
-        
-        deflected_lever = com - deflected_pivot # [0.0, 0.1, -0.001]
-        deflected_torque = np.cross(deflected_lever, weight)
-        
-        t_torsional = abs(np.dot(deflected_torque, ray_dir))
-        t_total = np.linalg.norm(deflected_torque)
-        
-        ratio = t_torsional / t_total if t_total > 0 else 0
-        
-        # [FIX-4] rejection threshold
-        is_rejected = ratio > 0.5
-        
-        self.assertTrue(
-            is_rejected,
-            f"\n\n[HYPOTHESIS PROVEN: TANGENTIAL ARTIFACT]\n"
-            f"A mere 2mm triangulation error on the exit wall shifted the pivot by 1mm.\n"
-            f"This created an artificial torsion ratio of {ratio:.2f} (> 0.5).\n"
-            f"The pipeline painted this pixel BLACK, creating the vertical stripes!"
+from dataset_api import compute_single_contact_torque, fast_compute_single_point_field
+
+
+class TestTangentialPerturbations(unittest.TestCase):
+    def test_small_tangential_deflection_changes_torque_smoothly(self):
+        com = np.array([0.0, 0.1, 0.0], dtype=np.float32)
+        weight = np.array([0.0, -9.81, 0.0], dtype=np.float32)
+
+        ideal_contact = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+        deflected_contact = np.array([0.0, 0.0, 0.001], dtype=np.float32)
+
+        ideal_torque = compute_single_contact_torque(ideal_contact, com, weight)
+        deflected_torque = compute_single_contact_torque(deflected_contact, com, weight)
+
+        np.testing.assert_allclose(ideal_torque, [0.0, 0.0, 0.0], rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(deflected_torque, [-0.00981, 0.0, 0.0], rtol=1e-6, atol=1e-6)
+        self.assertLess(np.linalg.norm(deflected_torque - ideal_torque), 0.02)
+
+    def test_deflected_visible_hit_is_exported_not_rejected(self):
+        com = np.array([0.0, 0.1, 0.0], dtype=np.float32)
+        weight = np.array([0.0, -9.81, 0.0], dtype=np.float32)
+        cam_pos = np.array([1.0, 0.0, 0.001], dtype=np.float32)
+        fwd = np.array([-1.0, 0.0, 0.0], dtype=np.float32)
+        r = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+        cu = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+        torque_map = fast_compute_single_point_field(
+            np.array([0], dtype=np.int64),
+            np.array([1.0], dtype=np.float32),
+            1,
+            cam_pos,
+            fwd,
+            r,
+            cu,
+            np.array([[0.0, 0.0]], dtype=np.float32),
+            com,
+            weight,
         )
+
+        np.testing.assert_allclose(torque_map[0], [-0.00981, 0.0, 0.0], rtol=1e-6, atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
