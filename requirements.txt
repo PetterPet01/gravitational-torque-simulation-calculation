@@ -1,0 +1,12 @@
+numpy
+pillow
+numba
+opencv-python
+trimesh
+matplotlib
+open3d
+pyembree
+pybullet
+
+# Optional GPU acceleration for machines with a compatible CUDA setup.
+cupy

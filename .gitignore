@@ -1,0 +1,55 @@
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+env/
+
+# Local/editor state
+.DS_Store
+.idea/
+.vscode/
+.agents/
+.codex/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+
+# Backups and archives
+backup*.zip
+*.tar
+*.tar.gz
+*.tgz
+
+# Generated dataset/export directories
+[0-9]*/
+*+old/
+*_old/
+test_dataset_export/
+test_selective_export/
+
+# Generated renders, tensors, and meshes
+*.png
+*.jpg
+*.jpeg
+*.npy
+*.npz
+*.ply
+*.obj
+*.mtl
+*.stl
+
+# Keep source and project metadata trackable even if names overlap patterns above.
+!.gitignore
+!*.py
+!README.md
+!requirements.txt
+!pyproject.toml
