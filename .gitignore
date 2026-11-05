@@ -53,3 +53,13 @@ test_selective_export/
 !README.md
 !requirements.txt
 !pyproject.toml
+
+# Include the grouped research-paper PDFs in this repository.
+!/physical_property_papers_grouped_2026-11-05/00_*/
+!/physical_property_papers_grouped_2026-11-05/00_*/**
+!/physical_property_papers_grouped_2026-11-05/01_*/
+!/physical_property_papers_grouped_2026-11-05/01_*/**
+!/physical_property_papers_grouped_2026-11-05/02_*/
+!/physical_property_papers_grouped_2026-11-05/02_*/**
+!/physical_property_papers_grouped_2026-11-05/03_*/
+!/physical_property_papers_grouped_2026-11-05/03_*/**
